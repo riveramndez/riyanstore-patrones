@@ -1748,6 +1748,46 @@ function showScreen(name){
   document.getElementById(name).classList.add('active');
 }
 
+/* ---------------- Botón/gesto "atrás" del celular ----------------
+   Mantiene una entrada extra en el historial mientras haya una pantalla
+   distinta de Inicio o un cuadro (modal) abierto. Al dar "atrás" se cierra
+   el cuadro o se usa la flecha ‹ de la pantalla; en Inicio sale normal. */
+(function(){
+  let armed = false, ignoreNext = false;
+  function activeScreenId(){
+    const a = document.querySelector('.screen.active');
+    return a ? a.id : 'home';
+  }
+  function openModal(){ return document.querySelector('.modal-overlay.active'); }
+  function needArmed(){ return activeScreenId() !== 'home' || !!openModal(); }
+  function sync(){
+    const need = needArmed();
+    if(need && !armed){
+      try{ history.pushState({riyanBack:1}, ''); armed = true; }catch(e){}
+    } else if(!need && armed){
+      armed = false; ignoreNext = true;
+      try{ history.back(); }catch(e){ ignoreNext = false; }
+    }
+  }
+  window.addEventListener('popstate', function(){
+    if(ignoreNext){ ignoreNext = false; return; }
+    armed = false;               // esa entrada ya se consumió
+    const m = openModal();
+    if(m){
+      const c = m.querySelector('.cancel');
+      if(c) c.click(); else m.classList.remove('active');
+    } else if(activeScreenId() !== 'home'){
+      const scr = document.querySelector('.screen.active');
+      const b = Array.from(scr.querySelectorAll('.icon-btn')).find(x => x.textContent.trim() === '‹');
+      if(b) b.click(); else showScreen('home');
+    }
+    sync();
+  });
+  const mo = new MutationObserver(sync);
+  mo.observe(document.body, {subtree:true, attributes:true, attributeFilter:['class']});
+  sync();
+})();
+
 /* ---------------- HOME: listar patrones ---------------- */
 let patternSearchQuery = '';
 async function renderHome(){
