@@ -1639,6 +1639,27 @@ async function dbGetAll(){
     req.onerror = () => reject(req.error);
   });
 }
+// Lista SOLO los datos de cada patrón (id, nombre, fecha) sin cargar los PDF en memoria.
+// Lee de uno en uno con un cursor, así la memoria nunca se llena con todos los PDF a la vez.
+async function dbGetAllMeta(){
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const out = [];
+    const tx = db.transaction(STORE, 'readonly');
+    const req = tx.objectStore(STORE).openCursor();
+    req.onsuccess = () => {
+      const c = req.result;
+      if(c){
+        const { pdfBuffer, ...rest } = c.value;
+        out.push(rest);
+        c.continue();
+      } else {
+        resolve(out);
+      }
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
 async function dbGet(id){
   const db = await openDB();
   return new Promise((resolve, reject) => {
@@ -1794,7 +1815,7 @@ async function renderHome(){
   stopTimerInterval();
   updateOrdersUrgentBadge();
   const list = document.getElementById('pattern-list');
-  let patterns = await dbGetAll();
+  let patterns = await dbGetAllMeta();
   patterns.sort((a,b) => b.createdAt - a.createdAt);
   renderResumeCard(patterns);
   const allPatternsEmpty = patterns.length === 0;
@@ -3142,7 +3163,7 @@ async function openOrderDetail(id){
 
 async function populateOrderPatternSelect(){
   const select = document.getElementById('order-pattern-select');
-  const patterns = await dbGetAll();
+  const patterns = await dbGetAllMeta();
   patterns.sort((a, b) => b.createdAt - a.createdAt);
   select.innerHTML = '<option value="">Ninguno</option>';
   patterns.forEach(p => {
@@ -4462,13 +4483,13 @@ document.getElementById('btn-backup-back').addEventListener('click', () => {
 });
 
 function arrayBufferToBase64(buffer){
-  let binary = '';
   const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
+  const chunkSize = 30720; // múltiplo de 3, para poder unir los pedazos sin romper el base64
+  const parts = [];
   for(let i = 0; i < bytes.length; i += chunkSize){
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    parts.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize))));
   }
-  return btoa(binary);
+  return parts.join('');
 }
 function base64ToArrayBuffer(base64){
   const binary = atob(base64);
@@ -4478,24 +4499,35 @@ function base64ToArrayBuffer(base64){
 }
 
 async function buildBackupBlob(){
-  const patterns = await dbGetAll();
-  const patternsExport = patterns.map(p => ({
-    id: p.id, name: p.name, createdAt: p.createdAt,
-    pdfBase64: arrayBufferToBase64(p.pdfBuffer)
-  }));
   const ls = {};
   for(let i = 0; i < localStorage.length; i++){
     const key = localStorage.key(i);
     ls[key] = localStorage.getItem(key);
   }
-  const backup = {
-    version: 1,
-    app: 'Riyan Store - Patrones',
-    exportedAt: new Date().toISOString(),
-    localStorage: ls,
-    patterns: patternsExport
-  };
-  const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' });
+  const head = '{"version":1,"app":"Riyan Store - Patrones","exportedAt":' + JSON.stringify(new Date().toISOString()) +
+    ',"localStorage":' + JSON.stringify(ls) + ',"patterns":[';
+  // Se arma por pedazos (un patrón a la vez) y cada pedazo se guarda como Blob,
+  // para no tener todos los PDF + su base64 + el JSON completo en memoria al mismo tiempo.
+  const parts = [new Blob([head])];
+  const db = await openDB();
+  await new Promise((resolve, reject) => {
+    let first = true;
+    const tx = db.transaction(STORE, 'readonly');
+    const req = tx.objectStore(STORE).openCursor();
+    req.onsuccess = () => {
+      const c = req.result;
+      if(!c){ resolve(); return; }
+      const p = c.value;
+      const piece = (first ? '' : ',') + '{"id":' + JSON.stringify(p.id) + ',"name":' + JSON.stringify(p.name) +
+        ',"createdAt":' + JSON.stringify(p.createdAt) + ',"pdfBase64":"' + arrayBufferToBase64(p.pdfBuffer) + '"}';
+      first = false;
+      parts.push(new Blob([piece]));
+      c.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+  parts.push(new Blob([']}']));
+  const blob = new Blob(parts, { type: 'application/json' });
   const dateStr = new Date().toISOString().slice(0, 10);
   return { blob, filename: 'respaldo-riyanstore-' + dateStr + '.json' };
 }
@@ -4562,7 +4594,7 @@ document.getElementById('backup-file-input').addEventListener('change', async (e
     Object.keys(backup.localStorage).forEach(k => {
       localStorage.setItem(k, backup.localStorage[k]);
     });
-    const existing = await dbGetAll();
+    const existing = await dbGetAllMeta();
     for(const p of existing){ await dbDelete(p.id); }
     if(Array.isArray(backup.patterns)){
       for(const p of backup.patterns){
@@ -4968,7 +5000,7 @@ document.getElementById('btn-stats-back').addEventListener('click', () => {
 
 async function renderStats(){
   const content = document.getElementById('stats-content');
-  const patterns = await dbGetAll();
+  const patterns = await dbGetAllMeta();
   const nameById = {};
   patterns.forEach(p => { nameById[p.id] = p.name; });
 
@@ -5594,6 +5626,10 @@ async function checkAutoGDriveBackup(){
   const last = parseInt(localStorage.getItem(LAST_GDRIVE_BACKUP_KEY) || '0', 10);
   const intervalMs = getGDriveIntervalHours() * 60 * 60 * 1000;
   if(Date.now() - last < intervalMs) return;
+  // Si un intento anterior se cayó a la mitad, no lo repetimos en cada apertura: máximo uno por hora.
+  const lastTry = parseInt(localStorage.getItem('amigurumi_last_gdrive_try') || '0', 10);
+  if(Date.now() - lastTry < 60 * 60 * 1000) return;
+  localStorage.setItem('amigurumi_last_gdrive_try', String(Date.now()));
   try{ await uploadBackupToDrive(); }catch(e){ /* silencioso: se reintenta la próxima vez que abra la app */ }
 }
 
@@ -5618,8 +5654,8 @@ document.getElementById('btn-gdrive-test').addEventListener('click', async () =>
 /* ---------------- Init ---------------- */
 applyStoreBranding();
 renderHome();
-checkAutoTelegramBackup();
-handleGoogleAuthRedirect().then(() => { checkAutoGDriveBackup(); });
+setTimeout(checkAutoTelegramBackup, 8000);
+handleGoogleAuthRedirect().then(() => { setTimeout(checkAutoGDriveBackup, 20000); });
 </script>
 </body>
 </html>
